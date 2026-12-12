@@ -1,0 +1,129 @@
+// Relay multijugador para Cloudflare Workers + Durable Objects (WebSocket Hibernation).
+// Un único Durable Object ("hub") gestiona todas las salas en memoria/atributos de socket.
+import { DurableObject } from "cloudflare:workers";
+
+const MG = 19792; // paquete de juego
+const MC = 19793; // control cliente -> servidor (unirse)
+const MR = 19794; // respuesta servidor -> cliente
+const MAX_PLAYERS = 8;
+const ALPHA = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+export default {
+  async fetch(request, env) {
+    if (request.headers.get("Upgrade") !== "websocket") {
+      return new Response("Relay multijugador OK", { status: 200 });
+    }
+    return env.HUB.get(env.HUB.idFromName("hub")).fetch(request);
+  },
+};
+
+function reply(status, id, code) {
+  const b = new ArrayBuffer(12 + code.length + 1), d = new DataView(b);
+  d.setUint32(0, MR, true);
+  d.setUint32(4, status, true);
+  d.setUint32(8, id, true);
+  for (let i = 0; i < code.length; i++) d.setUint8(12 + i, code.charCodeAt(i));
+  return b;
+}
+
+function byePacket(id) {
+  const b = new ArrayBuffer(41), d = new DataView(b);
+  d.setUint32(0, MG, true);
+  d.setUint32(4, id, true);
+  d.setUint32(12, 2, true); // flags: bit1 = el jugador se fue
+  return b;
+}
+
+export class Hub extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.cache = new WeakMap();
+  }
+
+  async fetch(request) {
+    const [client, server] = Object.values(new WebSocketPair());
+    this.ctx.acceptWebSocket(server);
+    this.setAtt(server, { room: "", id: 0 });
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  att(ws) {
+    let a = this.cache.get(ws);
+    if (!a) {
+      a = ws.deserializeAttachment() || { room: "", id: 0 };
+      this.cache.set(ws, a);
+    }
+    return a;
+  }
+  setAtt(ws, a) {
+    this.cache.set(ws, a);
+    try { ws.serializeAttachment(a); } catch (e) {}
+  }
+  members(room) {
+    const out = [];
+    for (const w of this.ctx.getWebSockets()) {
+      const a = this.att(w);
+      if (a.room === room) out.push([w, a]);
+    }
+    return out;
+  }
+
+  async webSocketMessage(ws, msg) {
+    if (typeof msg === "string" || msg.byteLength < 5 || msg.byteLength > 1024) return;
+    const dv = new DataView(msg), magic = dv.getUint32(0, true), a = this.att(ws);
+
+    if (magic === MC) return this.join(ws, a, dv, msg);
+    if (magic !== MG || !a.room || msg.byteLength < 41) return;
+
+    dv.setUint32(4, a.id, true); // el servidor fija el ID: nadie puede suplantar a otro
+    for (const w of this.ctx.getWebSockets()) {
+      const b = this.att(w);
+      if (b.room === a.room && b.id !== a.id) { try { w.send(msg); } catch (e) {} }
+    }
+    // paquetes "completos" (cada ~500 ms) -> el servidor responde con un pong para detectar caídas
+    if (dv.getUint32(12, true) & 4) { try { ws.send(reply(9, 0, "")); } catch (e) {} }
+  }
+
+  join(ws, a, dv, msg) {
+    if (a.room) return;
+    const mode = dv.getUint8(4); // 0 unirse, 1 crear, 2 unirse o crear (reconexión)
+    let code = "";
+    for (const c of new Uint8Array(msg, 5)) { if (c === 0) break; code += String.fromCharCode(c); }
+    code = code.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8);
+
+    if (mode === 1) {
+      do {
+        const r = crypto.getRandomValues(new Uint8Array(5));
+        code = Array.from(r, (x) => ALPHA[x % 32]).join("");
+      } while (this.members(code).length);
+    }
+    const mem = this.members(code);
+    if (!code || (mode === 0 && !mem.length)) return ws.send(reply(1, 0, ""));
+    if (mem.length >= MAX_PLAYERS) return ws.send(reply(2, 0, ""));
+
+    const used = new Set(mem.map(([, b]) => b.id));
+    let id;
+    do { id = 1 + Math.floor(Math.random() * 65000); } while (used.has(id));
+    this.setAtt(ws, { room: code, id });
+    ws.send(reply(0, id, code));
+  }
+
+  leave(ws) {
+    const a = this.att(ws);
+    if (!a.room) return;
+    this.setAtt(ws, { room: "", id: 0 });
+    const bye = byePacket(a.id);
+    for (const w of this.ctx.getWebSockets()) {
+      const b = this.att(w);
+      if (b.room === a.room) { try { w.send(bye); } catch (e) {} }
+    }
+  }
+
+  async webSocketClose(ws, code, reason) {
+    this.leave(ws);
+    try { ws.close(code, reason); } catch (e) {}
+  }
+  async webSocketError(ws) {
+    this.leave(ws);
+  }
+}
