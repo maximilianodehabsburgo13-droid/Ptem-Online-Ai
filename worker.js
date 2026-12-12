@@ -86,11 +86,19 @@ export class Hub extends DurableObject {
 
   join(ws, a, dv, msg) {
     if (a.room) return;
-    const mode = dv.getUint8(4); // 0 unirse, 1 crear, 2 unirse o crear (reconexión)
+    const mode = dv.getUint8(4); // 0 unirse, 1 crear, 2 unirse o crear (reconexión), 3 sala pública
     let code = "";
     for (const c of new Uint8Array(msg, 5)) { if (c === 0) break; code += String.fromCharCode(c); }
     code = code.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8);
 
+    if (mode === 3) {
+      // sala pública: entra en la primera "PUBn" con hueco (los códigos privados nunca coinciden)
+      code = "PUB1";
+      for (let n = 1; n <= 60; n++) {
+        const c = "PUB" + n;
+        if (this.members(c).length < MAX_PLAYERS) { code = c; break; }
+      }
+    }
     if (mode === 1) {
       do {
         const r = crypto.getRandomValues(new Uint8Array(5));
@@ -98,7 +106,7 @@ export class Hub extends DurableObject {
       } while (this.members(code).length);
     }
     const mem = this.members(code);
-    if (!code || (mode === 0 && !mem.length)) return ws.send(reply(1, 0, ""));
+    if (!code || (mode === 0 && !mem.length && !code.startsWith("PUB"))) return ws.send(reply(1, 0, ""));
     if (mem.length >= MAX_PLAYERS) return ws.send(reply(2, 0, ""));
 
     const used = new Set(mem.map(([, b]) => b.id));
